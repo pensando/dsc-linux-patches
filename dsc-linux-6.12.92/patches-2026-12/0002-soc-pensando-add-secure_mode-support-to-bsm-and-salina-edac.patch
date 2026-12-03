@@ -1,0 +1,453 @@
+From 9eaa92b6ddc6a58946206681e56cd0fe28d78552 Mon Sep 17 00:00:00 2001
+From: Rahul Shekhar <40581610+rahshekh@users.noreply.github.com>
+Date: Fri, 20 Nov 2026 16:59:10 -0800
+Subject: [PATCH] soc: pensando: add secure_mode support to bsm and salina edac
+ (#640)
+
+In secure_mode, ATF enables PRP security and the kernel can no longer
+access secure registers directly; reads return a decode-error SError
+that is ignored, leaving the drivers with bogus values. Port the
+secure_mode detection from pensando-5.10 (#535) and use it in the BSM
+and Salina EDAC drivers.
+
+pen_secure: add pen_secure_mode_enabled(), which reads the
+/secure_mode "enable" property that U-Boot adds to the device tree.
+A missing node or property means non-secure. The header lives in
+include/linux/soc/pensando/ so drivers outside drivers/soc/pensando
+can use it, and the symbol is exported for modules.
+
+bsm: in secure mode, read and write the BSM register through BL31
+(PENFW_OP_GET_BSM_STATE / PENFW_OP_SET_BSM_STATE) instead of MMIO,
+selecting the N1 or A35 BSM by physical address. Only ioremap the
+register in non-secure mode. Skip an instance whose state cannot be
+read instead of registering it with a bogus value. Requires BL31
+support for GET_BSM_STATE returning the value in x1 with the BSM
+selector in x2.
+
+salina_edac: in non-secure mode, map the memory controller registers
+and access them directly; keep the BL31 SMC path for secure mode.
+
+Move PENFW_CALL_FID and PENFW_DICE_CALL_FID to penfw.h so cap_bsm.c
+can issue the BSM SMCs directly.
+
+Signed-off-by: rahshekh <rahulshekhar@pensando.io>
+---
+ drivers/edac/salina_edac.c              |  38 +++++++-
+ drivers/soc/pensando/Makefile           |   2 +-
+ drivers/soc/pensando/cap_bsm.c          | 117 +++++++++++++++++++++---
+ drivers/soc/pensando/pen_secure.c       |  42 +++++++++
+ drivers/soc/pensando/penfw.h            |   5 +
+ drivers/soc/pensando/penfw_smc.c        |   3 -
+ include/linux/soc/pensando/pen_secure.h |  13 +++
+ 7 files changed, 199 insertions(+), 21 deletions(-)
+ create mode 100644 drivers/soc/pensando/pen_secure.c
+ create mode 100644 include/linux/soc/pensando/pen_secure.h
+
+diff --git a/drivers/edac/salina_edac.c b/drivers/edac/salina_edac.c
+index c732f4ff84c5..5eb0b7f11558 100644
+--- a/drivers/edac/salina_edac.c
++++ b/drivers/edac/salina_edac.c
+@@ -12,6 +12,7 @@
+ #include <linux/of_device.h>
+ #include <linux/panic_notifier.h>
+ #include <linux/arm-smccc.h>
++#include <linux/soc/pensando/pen_secure.h>
+ #include "edac_module.h"
+ 
+ #define SAL_MC_NCHANS			4
+@@ -53,7 +54,9 @@ enum pen_secreg_smc_err_codes {
+ };
+ 
+ struct salina_mcdata {
+-	phys_addr_t base[SAL_MC_NCHANS];	/* per-channel MC physical base addresses */
++	phys_addr_t phys[SAL_MC_NCHANS];	/* per-channel MC physical base addresses */
++	void __iomem *base[SAL_MC_NCHANS];	/* per-channel MC registers (non-secure) */
++	bool is_secure;				/* access registers via BL31 SMC */
+ };
+ 
+ static struct salina_mcdata *g_mcp;
+@@ -67,11 +70,20 @@ struct salina_mcpoll_res {
+ 	char msg[128];			/* informational message */
+ };
+ 
++/*
++ * In secure mode the MC registers cannot be accessed directly from the
++ * kernel; all accesses go through BL31 via SMC.
++ */
+ static inline int salina_mctl_read(struct salina_mcdata *mcp, int chan, int reg,
+ 				   u32 *val)
+ {
+ 	struct arm_smccc_res res = {0};
+-	phys_addr_t addr = mcp->base[chan] + SAL_MC_MCTL_OFFS + 4 * reg;
++	phys_addr_t addr = mcp->phys[chan] + SAL_MC_MCTL_OFFS + 4 * reg;
++
++	if (!mcp->is_secure) {
++		*val = readl(mcp->base[chan] + SAL_MC_MCTL_OFFS + 4 * reg);
++		return 0;
++	}
+ 
+ 	arm_smccc_smc(PEN_SECREG_SMC_CALL_FID,
+ 		      PEN_SECREG_SMC_REG_READ, addr,
+@@ -91,7 +103,12 @@ static inline int salina_mctl_write(struct salina_mcdata *mcp, int chan, int reg
+ 				    u32 data)
+ {
+ 	struct arm_smccc_res res = {0};
+-	phys_addr_t addr = mcp->base[chan] + SAL_MC_MCTL_OFFS + 4 * reg;
++	phys_addr_t addr = mcp->phys[chan] + SAL_MC_MCTL_OFFS + 4 * reg;
++
++	if (!mcp->is_secure) {
++		writel(data, mcp->base[chan] + SAL_MC_MCTL_OFFS + 4 * reg);
++		return 0;
++	}
+ 
+ 	arm_smccc_smc(PEN_SECREG_SMC_CALL_FID,
+ 		      PEN_SECREG_SMC_REG_WRITE, addr,
+@@ -244,8 +261,12 @@ static int salina_edac_mc_probe(struct platform_device *pdev)
+ 	struct mem_ctl_info *mci;
+ 	struct salina_mcdata *mcp;
+ 	struct resource *r;
++	void __iomem *base[SAL_MC_NCHANS] = { NULL };
++	bool is_secure;
+ 	int chan;
+ 
++	is_secure = pen_secure_mode_enabled();
++
+ 	for (chan = 0; chan < SAL_MC_NCHANS; chan++) {
+ 		r = platform_get_resource(pdev, IORESOURCE_MEM, chan);
+ 		if (!r) {
+@@ -253,6 +274,13 @@ static int salina_edac_mc_probe(struct platform_device *pdev)
+ 				chan);
+ 			return -ENODEV;
+ 		}
++		if (is_secure)
++			continue;
++		base[chan] = devm_ioremap_resource(&pdev->dev, r);
++		if (IS_ERR(base[chan])) {
++			dev_err(&pdev->dev, "Unable to map regs %d\n", chan);
++			return PTR_ERR(base[chan]);
++		}
+ 	}
+ 
+ 	layers[0].type = EDAC_MC_LAYER_CHANNEL;
+@@ -264,9 +292,11 @@ static int salina_edac_mc_probe(struct platform_device *pdev)
+ 		return -ENXIO;
+ 
+ 	mcp = mci->pvt_info;
++	mcp->is_secure = is_secure;
+ 	for (chan = 0; chan < SAL_MC_NCHANS; chan++) {
+ 		r = platform_get_resource(pdev, IORESOURCE_MEM, chan);
+-		mcp->base[chan] = r->start;
++		mcp->phys[chan] = r->start;
++		mcp->base[chan] = base[chan];
+ 	}
+ 
+ 	salina_init_dimms(mci);
+diff --git a/drivers/soc/pensando/Makefile b/drivers/soc/pensando/Makefile
+index 8e61793e3a95..85351949edb1 100644
+--- a/drivers/soc/pensando/Makefile
++++ b/drivers/soc/pensando/Makefile
+@@ -1,7 +1,7 @@
+ #
+ # Pensando SoC drivers
+ #
+-obj-y += cap_soc.o
++obj-y += cap_soc.o pen_secure.o
+ 
+ CFLAGS_cap_mem.o := -I$(src)
+ ccflags-$(CONFIG_PENSANDO_SOC_PCIE) += -DPEN_COMPAT_V2
+diff --git a/drivers/soc/pensando/cap_bsm.c b/drivers/soc/pensando/cap_bsm.c
+index 96804f22c714..a93e10de5545 100644
+--- a/drivers/soc/pensando/cap_bsm.c
++++ b/drivers/soc/pensando/cap_bsm.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2019-2021, Pensando Systems Inc.
+  */
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/export.h>
+ #include <linux/platform_device.h>
+ #include <linux/of.h>
+@@ -10,17 +11,26 @@
+ #include <linux/io.h>
+ #include "bsm_dev.h"
+ #include "cap_soc.h"
++#include "penfw.h"
++#include <linux/soc/pensando/pen_secure.h>
+ 
+ struct bsm {
+ 	void __iomem *base;
+ 	resource_size_t phys;
+ 	uint32_t val;
++	uint32_t sel;
+ 	bool read_only;
+ };
+ 
+ #define BSM_MAX_INSTANCES 4
++
++#define BSM_SEL_A35         0
++#define BSM_SEL_N1          1
++#define BSM_N1_BASE_ADDR    0x6100020c
++
+ static struct bsm bsm_instances[BSM_MAX_INSTANCES];
+ static int bsm_count;
++static bool is_secure_mode;
+ 
+ #define BSM_SHOW_INT(n, s) \
+ 	static ssize_t n##_show(struct device *dev,			\
+@@ -55,11 +65,79 @@ static const char *fwnames[4] = {
+ BSM_SHOW_FWID(fwid,  FWID);
+ BSM_SHOW_FWID(track, TRACK);
+ 
++static int bsm_set_running(uint32_t sel, uint32_t bsm)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(PENFW_CALL_FID, PENFW_OP_SET_BSM_STATE, bsm,
++					sel, 0, 0, 0, 0, &res);
++
++	/* BL31 may return a 32-bit status, e.g. 0x00000000ffffffff for unknown FID */
++	if ((s32)res.a0 < 0) {
++		pr_err("failed to set sel %#x bsm %#x ret=%d\n", sel,
++				bsm, (s32)res.a0);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++static int bsm_get_state(uint32_t sel, uint32_t *val)
++{
++	struct arm_smccc_res res;
++
++	arm_smccc_smc(PENFW_CALL_FID, PENFW_OP_GET_BSM_STATE, sel,
++					0, 0, 0, 0, 0, &res);
++
++	/* BL31 may return a 32-bit status, e.g. 0x00000000ffffffff for unknown FID */
++	if ((s32)res.a0 < 0) {
++		pr_err("failed to get state sel %u ret=%d\n", sel, (s32)res.a0);
++		return -EIO;
++	}
++
++	*val = (uint32_t)res.a1;
++	return 0;
++}
++
++/*
++ * In secure mode the BSM register cannot be accessed directly from the
++ * kernel; all accesses go through bl31 via SMC.
++ */
++static int bsm_read(struct bsm *b)
++{
++	if (is_secure_mode)
++		return bsm_get_state(b->sel, &b->val);
++
++	b->val = readl(b->base);
++	return 0;
++}
++
++/*
++ * Write val to the BSM register. The cached value is only updated once
++ * the write has succeeded, so it always reflects the hardware state.
++ */
++static int bsm_write(struct bsm *b, uint32_t val)
++{
++	int ret;
++
++	if (is_secure_mode) {
++		ret = bsm_set_running(b->sel, val);
++		if (ret)
++			return ret;
++	} else {
++		writel(val, b->base);
++	}
++
++	b->val = val;
++	return 0;
++}
++
+ static ssize_t success_store(struct device *dev,
+ 		struct device_attribute *attr, const char *buf, size_t count)
+ {
+ 	struct bsm *b = dev_get_drvdata(dev);
+ 	long val;
++	int ret;
+ 
+ 	if (b->read_only)
+ 		return -EPERM;
+@@ -67,8 +145,9 @@ static ssize_t success_store(struct device *dev,
+ 	if (kstrtoul(buf, 0, &val) < 0)
+ 		return -EINVAL;
+ 	if (val) {
+-		b->val &= ~(1 << BSM_RUNNING_LSB);
+-		writel(b->val, b->base);
++		ret = bsm_write(b, b->val & ~(1 << BSM_RUNNING_LSB));
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	return count;
+@@ -151,8 +230,9 @@ builtin_platform_driver(bsm_driver);
+ 
+ /*
+  * Boot State Machine init.
+- * Find all BSM nodes in device tree, map their registers, and if
+- * auto-booting set the BSM_RUNNING bit to continue BSM protection.
++ * Find all BSM nodes in device tree, read their state (directly, or via
++ * bl31 SMC in secure mode), and if auto-booting set the BSM_RUNNING bit
++ * to continue BSM protection.
+  * The bit will be cleared when userland comes up.
+  */
+ static int __init cap_bsm_init(void)
+@@ -161,6 +241,8 @@ static int __init cap_bsm_init(void)
+ 	struct device_node *np = NULL;
+ 	struct resource res;
+ 
++	is_secure_mode = pen_secure_mode_enabled();
++
+ 	while ((np = of_find_matching_node_and_match(np, bsm_of_match, &match))) {
+ 		struct bsm *b;
+ 
+@@ -178,18 +260,27 @@ static int __init cap_bsm_init(void)
+ 		b = &bsm_instances[bsm_count];
+ 		b->phys = res.start;
+ 		b->read_only = of_property_read_bool(np, "read-only");
+-		b->base = ioremap(res.start, resource_size(&res));
+-		if (!b->base) {
+-			pr_err("bsm: failed to map register for %s\n", np->name);
++		b->sel = (b->phys == BSM_N1_BASE_ADDR) ? BSM_SEL_N1 : BSM_SEL_A35;
++		b->base = NULL;
++		if (!is_secure_mode) {
++			b->base = ioremap(res.start, resource_size(&res));
++			if (!b->base) {
++				pr_err("bsm: failed to map register for %s\n", np->name);
++				continue;
++			}
++		}
++		if (bsm_read(b)) {
++			pr_err("bsm: failed to read state for %s\n", np->name);
++			if (b->base)
++				iounmap(b->base);
++			b->base = NULL;
+ 			continue;
+ 		}
+-
+-		b->val = readl(b->base);
+ #ifdef CONFIG_PENSANDO_SOC_BSM_ENABLE
+-		if (!b->read_only && (b->val & (1 << BSM_AUTOBOOT_LSB))) {
+-			b->val |= 1 << BSM_RUNNING_LSB;
+-			writel(b->val, b->base);
+-		}
++		if (!b->read_only && (b->val & (1 << BSM_AUTOBOOT_LSB)) &&
++		    bsm_write(b, b->val | (1 << BSM_RUNNING_LSB)))
++			pr_err("bsm: failed to set running for %s, BSM protection not re-armed\n",
++			       np->name);
+ #endif
+ 		bsm_count++;
+ 	}
+diff --git a/drivers/soc/pensando/pen_secure.c b/drivers/soc/pensando/pen_secure.c
+new file mode 100644
+index 000000000000..5f315787b623
+--- /dev/null
++++ b/drivers/soc/pensando/pen_secure.c
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Copyright (c) 2022, Pensando Systems Inc.
++ */
++
++#include <linux/export.h>
++#include <linux/of.h>
++#include <linux/soc/pensando/pen_secure.h>
++
++static bool secure_mode;
++static bool secure_mode_init;
++
++/*
++ * U-Boot adds a /secure_mode node with an "enable" property to the
++ * device-tree. A missing node or property means non-secure mode.
++ */
++static bool of_get_secure_mode(void)
++{
++	struct device_node *np;
++	u32 enable = 0;
++
++	np = of_find_node_by_path("/secure_mode");
++	if (!np)
++		return false;
++
++	if (of_property_read_u32(np, "enable", &enable))
++		enable = 0;
++	of_node_put(np);
++
++	return enable != 0;
++}
++
++bool pen_secure_mode_enabled(void)
++{
++	if (!secure_mode_init) {
++		secure_mode = of_get_secure_mode();
++		secure_mode_init = true;
++	}
++
++	return secure_mode;
++}
++EXPORT_SYMBOL_GPL(pen_secure_mode_enabled);
+diff --git a/drivers/soc/pensando/penfw.h b/drivers/soc/pensando/penfw.h
+index 292d8eff17fe..55dda1ccd06c 100644
+--- a/drivers/soc/pensando/penfw.h
++++ b/drivers/soc/pensando/penfw.h
+@@ -6,6 +6,9 @@
+ #ifndef __PENFW_H__
+ #define __PENFW_H__
+ 
++#define PENFW_CALL_FID			    0xC2000002
++#define PENFW_DICE_CALL_FID		    0xC2000009
++
+ enum penfw_opcodes {
+ 	PENFW_OP_GET_API_VER = 0,
+ 	PENFW_OP_GET_PENTRUST_STA,
+@@ -26,6 +29,8 @@ enum penfw_opcodes {
+ 	// TODO: add support for sub-ops 16-23 and 25-36.
+ 	// Values should match SDK pal_fw.h and ATF sub-FIDs, these are common to Elba and Salina
+ 	PENFW_OP_GET_SECURE_INTERRUPTS = 24,
++	PENFW_OP_GET_BSM_STATE = 30,
++	PENFW_OP_SET_BSM_STATE = 33,
+ 	PENFW_OPCODE_MAX,
+ };
+ 
+diff --git a/drivers/soc/pensando/penfw_smc.c b/drivers/soc/pensando/penfw_smc.c
+index 67dbfa461fe6..033efd48a222 100644
+--- a/drivers/soc/pensando/penfw_smc.c
++++ b/drivers/soc/pensando/penfw_smc.c
+@@ -15,9 +15,6 @@
+ 
+ #include "penfw.h"
+ 
+-#define PENFW_CALL_FID			    0xC2000002
+-#define PENFW_DICE_CALL_FID		    0xC2000009
+-
+ /* Max combined sign_ctx + aux_data + data length for DICE SIGN_DATA */
+ #define PENFW_DICE_SIGN_MAX_IN_LEN	    SZ_64K
+ 
+diff --git a/include/linux/soc/pensando/pen_secure.h b/include/linux/soc/pensando/pen_secure.h
+new file mode 100644
+index 000000000000..9438303da184
+--- /dev/null
++++ b/include/linux/soc/pensando/pen_secure.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2025, Advanced Micro Devices, Inc.
++ */
++
++#ifndef _PEN_SECURE_H_
++#define _PEN_SECURE_H_
++
++#include <linux/types.h>
++
++bool pen_secure_mode_enabled(void);
++
++#endif /* _PEN_SECURE_H_ */
+-- 
+2.25.1
+
