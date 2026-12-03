@@ -1,0 +1,30 @@
+From e758afa195de194553d5c8e30d1b9435d7135eb4 Mon Sep 17 00:00:00 2001
+From: Brad Larson <bradley.larson@amd.com>
+Date: Mon, 16 Nov 2026 17:44:48 -0800
+Subject: [PATCH] arm64: dts: amd: salina-xen: align domU1 static-mem with
+ linux
+
+Signed-off-by: Brad Larson <bradley.larson@amd.com>
+Signed-off-by: rahshekh <rahulshekhar@pensando.io>
+---
+ arch/arm64/boot/dts/amd/salina-asic-xen.dts | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/amd/salina-asic-xen.dts b/arch/arm64/boot/dts/amd/salina-asic-xen.dts
+index dd1c8f34d0e1..05badf302044 100644
+--- a/arch/arm64/boot/dts/amd/salina-asic-xen.dts
++++ b/arch/arm64/boot/dts/amd/salina-asic-xen.dts
+@@ -131,8 +131,8 @@ domU1 {
+ 			direct-map;
+ 			domain-cpupool = <0xfde6>;
+ 
+-			/* hostnic guest RAM: 2 GiB from the ~3 GiB bank @ 0x82_00800000 */
+-			xen,static-mem = <0x82 0x00800000 0x00 0x80000000>;
++			/* hostnic (domU1) static RAM: 2 GiB @ 0x82_02000000 */
++			xen,static-mem = <0x82 0x02000000 0x00 0x80000000>;
+ 
+ 			module1 {
+ 				bootargs = "root=/dev/ram rw init=/init earlycon=pl011,mmio32,0x5000 console=ttyAMA0 softdog.soft_noboot=1 FW_NAME=goldfw ignore_loglevel";
+-- 
+2.25.1
+
